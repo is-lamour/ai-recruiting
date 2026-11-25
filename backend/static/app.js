@@ -191,6 +191,7 @@ let booleanPollTimer = null;
 let rescreenPollTimer = null;
 let scoreMin = 0;
 let scoreMax = 100;
+let searchQuery = "";
 let selectedIds = new Set();
 let viewMode = "main"; // "main" | "trash"
 
@@ -231,6 +232,9 @@ async function selectVacancy(id) {
   currentVacancy = allVacancies.find(v => v.id === id) || null;
   viewMode = "main";
   selectedIds.clear();
+  searchQuery = "";
+  const searchInput = document.getElementById("search-input");
+  if (searchInput) searchInput.value = "";
   currentMetrics = [];
   stopMetricsPoll();
   stopRescreenPoll();
@@ -760,6 +764,17 @@ function renderCandidates() {
   }
   if (viewMode === "main") {
     filtered = filtered.filter(c => (c.score ?? 0) >= scoreMin && (c.score ?? 0) <= scoreMax);
+  }
+  if (searchQuery.trim()) {
+    const q = searchQuery.trim().toLowerCase();
+    filtered = filtered.filter(c => {
+      const haystack = [
+        c.name, c.hh_url, c.summary, c.ai_comment,
+        ...(Array.isArray(c.pros) ? c.pros : []),
+        ...(Array.isArray(c.cons) ? c.cons : []),
+      ].filter(Boolean).join(" ").toLowerCase();
+      return haystack.includes(q);
+    });
   }
 
   filtered = [...filtered].sort((a, b) => {
@@ -1345,6 +1360,11 @@ function setupListeners() {
 
   document.getElementById("sort-select").addEventListener("change", e => {
     activeSort = e.target.value;
+    renderCandidates();
+  });
+
+  document.getElementById("search-input").addEventListener("input", e => {
+    searchQuery = e.target.value;
     renderCandidates();
   });
 

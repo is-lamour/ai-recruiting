@@ -271,6 +271,39 @@ function extractResumeHash(href) {
   }
 }
 
+// Тянем candidates_list с заданным limit и (опционально) page.
+// Падаем с ошибкой при HTTP != 2xx.
+// hh жёстко капует limit на 100: limit=200/500/1000 → HTTP 400 Bad Request.
+// Для >100 откликов надо листать через page=0,1,2,…
+async function fetchCandidatesList(vacancyId, limit, page) {
+  const params = { vacancyId, order: "RELEVANCE", limit: String(limit) };
+  if (typeof page === "number" && page > 0) params.page = String(page);
+  const apiUrl = `${window.location.origin}/shards/employer/vacancyresponses/candidates_list?` +
+    new URLSearchParams(params);
+  const res = await fetch(apiUrl, {
+    credentials: "include",
+    headers: { Accept: "application/json, text/plain, */*" },
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status} (limit=${limit}, page=${page})`);
+  return res.json();
+}
+
+// Собрать hash → name из одного ответа candidates_list
+function extractNameByHash(json, nameByHash) {
+  for (const r of json.resumes || []) {
+    const hash = r?._attributes?.hash;
+    if (!hash) continue;
+    const first = r?.firstName?.[0]?.string || "";
+    const last  = r?.lastName?.[0]?.string  || "";
+    nameByHash[hash] =
+      [first, last].filter(Boolean).join(" ") || r?.title?.[0]?.string || "";
+  }
+  // Маппинг applicant -> hash (содержит всех заявителей этой вакансии)
+  for (const v of Object.values(json.vacancyToResumeSkillMatch || {})) {
+    if (v?.resume_id && !(v.resume_id in nameByHash)) nameByHash[v.resume_id] = "";
+  }
+}
+
 async function collectAllResumeLinks(maxPages) {
   const params = new URLSearchParams(window.location.search);
   // Страница откликов: vacancyId; холодный поиск: context_predicted_vacancy_id
@@ -288,28 +321,33 @@ async function collectAllResumeLinks(maxPages) {
   let apiCollectedFull = false;
   if (vacancyId) {
     try {
-      const apiUrl = `${window.location.origin}/shards/employer/vacancyresponses/candidates_list?` +
-        new URLSearchParams({ vacancyId, order: "RELEVANCE", limit: "50" });
-      const res = await fetch(apiUrl, {
-        credentials: "include",
-        headers: { Accept: "application/json, text/plain, */*" },
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = await res.json();
-
-      // Имена и хэши из массива resumes (если endpoint его отдаёт)
+      // Размер «страницы» — 50, как hh показывает на экране. Значит limit=50 на запрос,
+      // и «Страниц: 1» = ровно первые 50 откликов, «Страниц: 2» = 100 и т.д.
+      // (hh капует limit на 100; 50 — заведомо принимается, проверили на живой странице).
+      const LIMIT = 50;
+      const MAX_PAGES = Math.max(1, Math.min(maxPages || 1, 20));
       const nameByHash = {};
-      for (const r of json.resumes || []) {
-        const hash = r?._attributes?.hash;
-        if (!hash) continue;
-        const first = r?.firstName?.[0]?.string || "";
-        const last  = r?.lastName?.[0]?.string  || "";
-        nameByHash[hash] =
-          [first, last].filter(Boolean).join(" ") || r?.title?.[0]?.string || "";
-      }
-      // Маппинг applicant -> hash (содержит всех заявителей этой вакансии)
-      for (const v of Object.values(json.vacancyToResumeSkillMatch || {})) {
-        if (v?.resume_id && !(v.resume_id in nameByHash)) nameByHash[v.resume_id] = "";
+      let total = null;
+
+      for (let page = 0; page < MAX_PAGES; page++) {
+        let json;
+        try {
+          json = await fetchCandidatesList(vacancyId, LIMIT, page);
+        } catch (e) {
+          if (page === 0) throw e; // первый запрос не прошёл → DOM-fallback
+          // Страница не загрузилась (напр. hh не принял page) — останавливаемся,
+          // но собранное ниже сохраняем.
+          console.warn(`[HH Screen] запрос страницы ${page} упал, останавливаем пагинацию:`, e);
+          break;
+        }
+        if (total == null) {
+          try { total = json.vacancyResponsesPaging?.total ?? null; } catch { total = null; }
+        }
+        const before = Object.keys(nameByHash).length;
+        extractNameByHash(json, nameByHash);
+        const after = Object.keys(nameByHash).length;
+        if (total != null && after >= total) break; // собрали всех
+        if (after === before) break;                // эта страница не добавила ничего — дальше пусто
       }
 
       let added = 0;
@@ -825,14 +863,34 @@ function getVacancyId(url) {
 // Тянем полный список откликов вакансии из внутреннего API hh (как в скрининге)
 // и строим карту: hash резюме -> { topicId, resumeId, discardStageId, name }
 async function loadResponsesMap(vacancyId) {
-  const apiUrl = `${window.location.origin}/shards/employer/vacancyresponses/candidates_list?` +
-    new URLSearchParams({ vacancyId, order: "RELEVANCE", limit: "50" });
-  const res = await fetch(apiUrl, { credentials: "include" });
-  if (!res.ok) throw new Error(`candidates_list HTTP ${res.status}`);
-  const j = await res.json();
+  // Лимит 100 — максимум, что принимает hh (200+ → 400). При >100 откликах
+  // листаем по page=1,2,… (иначе кандидаты после первых 100 не попали бы в карту,
+  // и отказ по ним проваливался бы в DOM-fallback).
+  const LIMIT = 100;
+  const MAX_PAGES = 20;
+  const cands = [];
+  const m = {};
+  let total = null;
 
-  const cands = j.contactCenterCandidates?.candidates || [];
-  const m = j.vacancyToResumeSkillMatch || {};
+  for (let page = 0; page < MAX_PAGES; page++) {
+    let j;
+    try {
+      j = await fetchCandidatesList(vacancyId, LIMIT, page);
+    } catch (e) {
+      if (page === 0) throw e; // первый запрос не прошёл → DOM-fallback
+      console.warn(`[HH Reject] запрос страницы ${page} упал, останавливаем пагинацию:`, e);
+      break;
+    }
+    if (total == null) {
+      try { total = j.vacancyResponsesPaging?.total ?? null; } catch { total = null; }
+    }
+    const pageCands = j.contactCenterCandidates?.candidates || [];
+    cands.push(...pageCands);
+    Object.assign(m, j.vacancyToResumeSkillMatch || {});
+    if (total != null && cands.length >= total) break; // собрали всех
+    if (pageCands.length === 0) break;                 // страниц больше нет
+  }
+
   const hashByRid = {};
   for (const [rid, v] of Object.entries(m)) {
     if (v && v.resume_id) hashByRid[rid] = v.resume_id;

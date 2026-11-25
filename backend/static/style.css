@@ -377,6 +377,20 @@ main { max-width: 1100px; margin: 0 auto; padding: 24px 16px; }
 }
 
 .filters { display: flex; gap: 6px; }
+.search-input {
+  padding: 7px 12px;
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  font-size: 13px;
+  background: #fff;
+  color: var(--text);
+  outline: none;
+  width: 220px;
+  max-width: 45vw;
+  transition: border-color .15s;
+}
+.search-input::placeholder { color: var(--text-muted); }
+.search-input:focus { border-color: #3b82f6; }
 .filter-btn {
   padding: 7px 14px;
   border: 1px solid var(--border);
